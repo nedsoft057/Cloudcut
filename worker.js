@@ -18,7 +18,8 @@ self.onmessage = async ({ data: msg }) => {
       }
       case 'mount': {
         try { ff.FS.mkdir(data.dir); } catch (e) {}
-        ff.FS.mount(ff.FS.filesystems.WORKERFS, { files: [data.file] }, data.dir);
+        // mount under a plain name so odd characters in the user's filename never reach ffmpeg
+        ff.FS.mount(ff.FS.filesystems.WORKERFS, { blobs: [{ name: data.name, data: data.file }] }, data.dir);
         break;
       }
       case 'unmount': {
@@ -30,6 +31,11 @@ self.onmessage = async ({ data: msg }) => {
         ff.exec(...data.args);
         res = ff.ret;
         ff.reset();
+        break;
+      }
+      case 'write': {
+        try { ff.FS.mkdir(data.dir); } catch (e) {}
+        ff.FS.writeFile(data.path, data.data);
         break;
       }
       case 'read': {

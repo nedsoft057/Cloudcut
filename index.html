@@ -512,7 +512,7 @@ $$('.rv').forEach(e=>io.observe(e));
 
 /* ================= ENGINE ================= */
 const CORE=[['https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm/','jsdelivr'],['https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm/','unpkg']];
-let worker=null,engineReady=null,msgId=0;const pending=new Map();let onProg=null,logs=[];
+let worker=null,engineReady=null,msgId=0;const pending=new Map();let onProg=null,onTime=null,logs=[];
 function call(type,data,transfer){return new Promise((res,rej)=>{const id=++msgId;pending.set(id,{res,rej});worker.postMessage({id,type,data},transfer||[])})}
 async function fetchBlobURL(url,mime,onp){
   const r=await fetch(url);if(!r.ok)throw new Error('HTTP '+r.status);
@@ -525,7 +525,7 @@ async function fetchBlobURL(url,mime,onp){
 function startWorker(){
   worker=new Worker('worker.js',{type:'module'});
   worker.onmessage=({data:m})=>{
-    if(m.type==='log'){logs.push(m.data.message);if(logs.length>200)logs.shift();return}
+    if(m.type==='log'){const msg=m.data.message;logs.push(msg);if(logs.length>200)logs.shift();const tm=msg.match(/time=\s*(\d+):(\d+):([\d.]+)/);if(tm&&onTime)onTime((+tm[1])*3600+(+tm[2])*60+(+tm[3]));return}
     if(m.type==='progress'){onProg&&onProg(m.data);return}
     const p=pending.get(m.id);if(!p)return;pending.delete(m.id);m.type==='ok'?p.res(m.data):p.rej(new Error(m.data));
   };
@@ -588,8 +588,9 @@ async function grabThumbs(){
 }
 async function probeDuration(f){
   // fallback when the browser can't read the file's duration: ask ffmpeg
-  await loadEngine(()=>{});await call('mount',{dir:'/in',file:f});logs=[];
-  try{await call('exec',{args:['-hide_banner','-i','/in/'+f.name]})}catch(e){}
+  await loadEngine(()=>{});try{await call('unmount',{dir:'/in'})}catch(e){}
+  await call('mount',{dir:'/in',file:f,name:'probe.'+extOf(f.name)});logs=[];
+  try{await call('exec',{args:['-hide_banner','-i','/in/probe.'+extOf(f.name)]})}catch(e){}
   await call('unmount',{dir:'/in'});
   const line=logs.find(l=>/Duration: \d/.test(l));if(!line)return 0;
   const m=line.match(/Duration: (\d+):(\d+):([\d.]+)/);return m?(+m[1])*3600+(+m[2])*60+(+m[3]):0;
@@ -646,13 +647,25 @@ $('#go').onclick=async()=>{
     await loadEngine(p=>setProg('Getting the cutter ready','One time download, about 31 MB. Next time it\'s instant.',p*.999));
     if(cancelled)throw new Error('cancelled');
     try{await call('unmount',{dir:'/in'})}catch(e){}
-    await call('mount',{dir:'/in',file});
-    const inp='/in/'+file.name;
+    // phones read mounted files slowly in tiny chunks, so smaller videos are loaded into memory once.
+    // big files stay mounted so we never hold the whole thing in memory.
+    const mobile=matchMedia('(pointer:coarse)').matches;
+    const inMem=file.size<=(mobile?300:900)*1048576;
+    let inp;
+    if(inMem){
+      setProg('Loading your video','Reading it into the cutter, nothing is uploaded',0);
+      const buf=new Uint8Array(await file.arrayBuffer());
+      inp='/work/input.'+ext;await call('write',{dir:'/work',path:inp,data:buf},[buf.buffer]);
+    }else{
+      await call('mount',{dir:'/in',file,name:'input.'+ext});inp='/in/input.'+ext;
+    }
     for(const p of plan){
       if(cancelled)throw new Error('cancelled');
       const out=`part${p.i}.${ext}`;const name=`${base}_part${String(p.i+1).padStart(2,'0')}_of_${String(n).padStart(2,'0')}.${ext}`;
       setProg(`Cutting part ${p.i+1} of ${n}`,`${fmt(p.start)} to ${fmt(p.start+p.len)}`,p.i/n);
-      onProg=d=>{const r=Math.max(0,Math.min(1,d.progress||0));setProg(`Cutting part ${p.i+1} of ${n}`,null,(p.i+r)/n);if(segEls[p.i])segEls[p.i].querySelector('.fill').style.transform=`scaleX(${r})`};
+      const showR=r=>{r=Math.max(0,Math.min(1,r||0));setProg(`Cutting part ${p.i+1} of ${n}`,`${fmt(p.start)} to ${fmt(p.start+p.len)} · ${fmt(r*p.len)} of ${fmt(p.len)} done`,(p.i+r)/n);if(segEls[p.i])segEls[p.i].querySelector('.fill').style.transform=`scaleX(${Math.max(.15,r)})`};
+      onProg=d=>{if(d&&d.progress>0&&d.progress<=1)showR(d.progress)};
+      onTime=s=>showR(s/p.len);
       if(segEls[p.i])segEls[p.i].querySelector('.fill').style.transform='scaleX(.15)';
       // cuts without re-encoding start on a keyframe, so a part can come out a touch long.
       // measure it and trim again until it fits inside the chosen length.
@@ -675,7 +688,7 @@ $('#go').onclick=async()=>{
       if(segEls[p.i]){segEls[p.i].querySelector('.fill').style.transform='scaleX(0)';segEls[p.i].classList.add('done')}
       addPartCard(r,n);
     }
-    try{await call('unmount',{dir:'/in'})}catch(e){}
+    if(inMem)await call('rm',{path:inp});else{try{await call('unmount',{dir:'/in'})}catch(e){}}
     setProg('All done',`${n} parts ready`,1);
     showResults();
   }catch(e){
@@ -689,7 +702,7 @@ $('#go').onclick=async()=>{
     if(results.length)showResults();
     $('#prog').classList.remove('on');
     if(!worker){engineReady=null}
-  }finally{busy=false;$('#go').disabled=false;onProg=null}
+  }finally{busy=false;$('#go').disabled=false;onProg=null;onTime=null}
 };
 
 function addPartCard(r,n){
